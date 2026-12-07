@@ -1,0 +1,201 @@
+---
+title: "Drive for Show, Putt for Dough?"
+author: "Will Maheras"
+format:
+  html: 
+    toc: true
+    toc-location: left
+    self-contained: true
+jupyter: python3
+---
+### Introduction
+On the PGA Tour, making the cut is what separates players who get paid from players who go home empty handed. After the first two rounds of a tournament, roughly half the field is cut, and only the players who survive play the weekend and earn money. For most players on tour, consistently making cuts is what keeps them employed. This raises a simple question: if a player wants to make more cuts, what part of his game should he work on?
+
+The phrase "drive for show, putt for dough", has been a popular saying in the golf world. The idea is that putting is actually what wins players tournaments, but is that actually true? This project test swhether that saying holds up in the data.
+
+
+### Background
+To compare different parts of the game, this project uses strokes gained. Strokes gained measures how many strokes a player gains or loses per round compared to the field. If Player A shot a 70 and the field, on average, shot a 72, then Player A gained 2 strokes on the field. It is split into four categories, off the tee, approach, around the green, and putting. Since each is measured in strokes, they can be compared directly. 
+
+### Data 
+The data covers PGA Tour tournaments from 2015-2022.
+
+```{python}
+import pandas as pd
+import numpy as np
+import plotly.express as px
+import statsmodels.api as sm
+
+pga = pd.read_csv("ASA All PGA Raw Data - Tourn Level.csv")
+pga.shape
+```
+
+```{python}
+pga['date'] = pd.to_datetime(pga['date'])
+
+pga = pga[['player', 'tournament id', 'date', 'season', 'no_cut', 'made_cut', 'Finish', 'sg_putt', 'sg_arg', 'sg_app', 'sg_ott']]
+
+pga.head()
+```
+
+### Cleaning Data
+Duplicates and tournaments without a cut are removed, since everyone "makes" the cut in those events. Withdrawals and disqualifications are also removed because those players did not actually miss the cut. Lastly, rows missing strokes gained are dropped.
+
+```{python}
+pga = pga.drop_duplicates(subset=['player', 'tournament id'])
+pga = pga[pga['no_cut'] == 0]
+pga = pga.query("Finish not in ['WD', 'W/D', 'DQ']")
+pga = pga.dropna()
+pga.shape
+```
+
+
+### Does putting win tournaments?
+```{python}
+pga['made_cut'].mean() # Share of players who made the cut
+```
+Players make the cut about 57% of the time, which is close to a coin flip each week.
+
+```{python}
+stats = ['sg_ott', 'sg_app', 'sg_arg', 'sg_putt']
+cut_means = pga.groupby('made_cut')[stats].mean().reset_index()
+
+cut_means
+```
+
+```{python}
+cut_long = cut_means.melt(id_vars='made_cut', var_name='stat', value_name='strokes_gained')
+
+cut_long['made_cut'] = cut_long['made_cut'].replace({0: 'Missed cut', 1: 'Made cut'})
+
+px.bar(cut_long, x='stat', y='strokes_gained', color='made_cut', barmode='group',
+     title='Cut makers vs. cut missers')
+```
+Cut makers are better in every category, with the largest gaps in approach and putting. This seems to support "putt for dough." However, a good putting week could just be luck, so the next step looks at which skills carry over from season to season.
+
+
+### Luck or skill?
+Each player's results are summarized by season. Only seasons with at least 10 events are kept, since a few tournaments is not enough to judge a player.
+
+```{python}
+seasons = pga.groupby(['player', 'season']).agg({
+    'made_cut': ['count', 'mean'],
+    'sg_ott': 'mean',
+    'sg_app': 'mean',
+    'sg_arg': 'mean',
+    'sg_putt': 'mean'
+}).reset_index()
+
+seasons.columns = ['player', 'season', 'events', 'cut_rate'] + stats
+seasons = seasons[seasons['events'] >= 10]
+
+seasons.head()
+```
+
+```{python}
+# Line up each season with the same player's next season
+next_season = seasons.rename(columns={'cut_rate': 'next_cut_rate',
+         'sg_ott': 'next_sg_ott',
+         'sg_app': 'next_sg_app',
+         'sg_arg': 'next_sg_arg',
+         'sg_putt': 'next_sg_putt'})
+
+next_season['season'] = next_season['season'] - 1
+next_season = next_season.drop(columns='events')
+both = pd.merge(seasons, next_season, on=['player', 'season'], how='inner')
+
+both.head()
+```
+
+### Which skills carry over each season?
+If a skill is real, a player who is good at it one year should still be good at it the next. A regression for each stat uses this season to predict next season, and a higher R-squared means the skill carries over more.
+
+```{python}
+carry_over = pd.DataFrame({
+    'stat': stats,
+    'r_squared': [sm.OLS(both['next_' + s],
+sm.add_constant(both[s])).fit().rsquared for s in stats]
+})
+
+carry_over
+```
+
+```{python}
+px.scatter(both, x='sg_ott', y='next_sg_ott', opacity=0.4,
+     title='Off the tee: this season vs. next season')
+```
+
+```{python}
+px.scatter(both, x='sg_putt', y='next_sg_putt', opacity=0.4,
+     title='Putting: this season vs. next season')
+```
+Last season's driving explains about 49% of next season's driving, compared to only about 15% for putting. Therefore, a good driver tends to stay a good driver, while a great putting year says little about the next one.
+
+```{python}
+px.bar(carry_over, x='stat', y='r_squared',
+    title='Which skills carry over to next season?')
+```
+
+
+## Model: Predicting next season's cut rate
+
+```{python}
+X = both[stats]
+X = sm.add_constant(X)
+y = both['next_cut_rate']
+cut_model = sm.OLS(y, X).fit()
+cut_model.summary()
+```
+All four stats are significant, but one stroke gained off the tee is worth about 17 percentage points in next season's cut rate compared to about 8 for putting, even though the R-squared of 0.26 shows a lot of a season still comes down to luck.
+
+## Simulation: what should a player work on?
+Simulating a pga season 10,000 times to see what the model means in actual cuts. The 0.5 value signifies a half stroke improvement in one category which then tests its significance.
+```{python}
+sims = pd.DataFrame()
+for stat in ['none'] + stats:# start from a typical player each time
+    player = both[stats].mean()
+    if stat != 'none':
+       player[stat] = player[stat] + 0.5
+    prob = cut_model.params['const'] + (cut_model.params[stats] * player).sum()
+    sims[stat] = np.random.binomial(25, prob, 10000)
+
+sims.head()
+```
+
+```{python}
+sims_long = sims.melt(var_name='improvement', value_name='cuts_made')
+
+px.box(sims_long, x='improvement', y='cuts_made',
+       title='Simulated seasons for a typical player (25 events)')
+```
+
+## Results
+
+```{python}
+results = sims_long.groupby('improvement')['cuts_made'].mean().reset_index()
+
+results['extra_cuts'] = results['cuts_made'] - sims['none'].mean()
+
+results
+```
+
+```{python}
+px.bar(results[results['improvement'] != 'none'], x='improvement', y='extra_cuts',
+       title='Extra cuts per season from a half stroke improvement')
+```
+A typical player makes about 15 of 25 cuts, and a half stroke improvement off the tee adds about 2 more per season, while the same improvement in putting adds only about 1.
+
+```{python}
+# same idea, but a one standard deviation improvement for each skill
+fair = pd.DataFrame({
+    'std': both[stats].std(),
+    'coef': cut_model.params[stats]
+})
+fair['extra_cuts'] = fair['coef'] * fair['std'] * 25
+fair
+```
+
+### Conclusion and Limitations
+In a single week, cut makers putt better than cut missers which makes the phrase seem true. However, much of that difference is from hot and cold weeks. Driving is the most consistent skill and the best predictor of future cuts, while putting is the least consistent. Therefore, a player trying to make more cuts over a full season should focus on his driving. 
+
+The data has several limitations. The data itself was good but not perfect, several tournaments did not track certain strokes gained metrics. Additionally the data does not account for weather which greatly affects how players perform. Lastly, the model only explains about a quarter of next season's cut rate which shows how much luck still plays a role in golf.
